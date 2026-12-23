@@ -1,0 +1,40 @@
+{
+  "adult": false,
+  "api": 1,
+  "capabilities": [
+    "search",
+    "recommendations",
+    "rankings",
+    "cover",
+    "metadata"
+  ],
+  "continuousFeed": true,
+  "description": "电影 · 电视剧 · 综艺 · 动漫 · 短剧 · 纪录片",
+  "hosts": [
+    "vidhub.tv",
+    "www.vidhub.tv",
+    "*.vidhub.tv",
+    "*.com",
+    "*.net",
+    "*.cn",
+    "*.cc",
+    "*.top",
+    "*.xyz",
+    "*.vip",
+    "*.live",
+    "*.tv",
+    "*.io"
+  ],
+  "id": "vidhub",
+  "name": "VidHub影视",
+  "rankings": [
+    {
+      "description": "VidHub影视首页推荐顺序。",
+      "id": "vidhub-hot",
+      "name": "热门推荐"
+    }
+  ],
+  "runtime": "js",
+  "version": "1.0.5",
+  "baseUrl": "https://www.vidhub.tv"
+}
