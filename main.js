@@ -177,7 +177,87 @@ function dramaOf(row, categoryName) {
     actor: cleanText(row.vod_actor),
     director: cleanText(row.vod_director),
   };
-  cacheWrite("drama:" + sourceId, drama, 30 * minuteMs);
+  // Pure construction: do NOT write "drama:" here. A sparse list row
+  // used to overwrite the richer detail cache (and parseDetail then
+  // read back its own just-written value, so its merge was a no-op).
+  // Callers go through rememberDrama(), which reads the old value,
+  // merges, and only then writes once.
+  return drama;
+}
+
+// Merge a freshly built drama with the cached one and write the result
+// back once. Fresh non-empty values win; empty/placeholder/generic
+// fresh values keep the cached (usually detail-derived) value, so a
+// sparse list row cannot erase cover/intro/actor/etc. from detail.
+function rememberDrama(drama) {
+  const cached = cacheRead("drama:" + drama.sourceId);
+  if (isRecord(cached)) {
+    const placeholder = (value) =>
+      value === "" || value === "0" || value === "0.0" ||
+      value === "暂无" || value === "未知" || value === "-";
+    for (const key of ["score", "year", "area", "actor", "director",
+                       "views", "heat", "onlineDate"]) {
+      if (placeholder(String(drama[key] || "")) && !placeholder(String(cached[key] || ""))) {
+        drama[key] = cached[key];
+      }
+    }
+    // Cover: fill from cache when fresh is empty; always store the
+    // fixUrl()ed form (doubanio img9 etc.) and keep both fields in sync.
+    const cover = fixUrl(firstNonEmpty(drama.cover, drama.coverUrl,
+                                       cached.cover, cached.coverUrl));
+    drama.cover = cover;
+    drama.coverUrl = cover;
+    // Intro: keep the more complete (longer) text, keep desc/intro in sync.
+    const freshIntro = firstNonEmpty(drama.intro, drama.desc);
+    const cachedIntro = firstNonEmpty(cached.intro, cached.desc);
+    const intro = runeCount(cachedIntro) > runeCount(freshIntro) ? cachedIntro : freshIntro;
+    drama.intro = intro;
+    drama.desc = intro;
+    // Title: detail falls back to the numeric id and list titles are
+    // truncated; neither may replace a fuller cached title.
+    const cachedTitle = firstNonEmpty(cached.title, cached.name);
+    if (cachedTitle !== "" &&
+        (drama.title === drama.sourceId ||
+         (cachedTitle.length > drama.title.length && cachedTitle.startsWith(drama.title)))) {
+      drama.title = cachedTitle;
+      drama.name = cachedTitle;
+    }
+    // Generic category labels (search/home/module name) must not
+    // replace a specific cached category.
+    const genericCategory = (value) =>
+      value === "" || value === "VidHub影视" || value === "搜索" || value === "推荐";
+    if (genericCategory(drama.categoryName) && !genericCategory(String(cached.categoryName || ""))) {
+      drama.categoryName = cached.categoryName;
+    }
+    if (drama.remark === "" && cached.remark) {
+      drama.remark = cached.remark;
+      if (drama.badge === "" || drama.badge === drama.year) {
+        drama.badge = cached.remark;
+      }
+    }
+    if (drama.badge === "" && cached.badge) {
+      drama.badge = cached.badge;
+    }
+    if ((!drama.tags || drama.tags.length === 0) &&
+        Array.isArray(cached.tags) && cached.tags.length > 0) {
+      drama.tags = cached.tags;
+    }
+    if (drama.releaseStatus === "unknown" &&
+        cached.releaseStatus && cached.releaseStatus !== "unknown") {
+      drama.releaseStatus = cached.releaseStatus;
+    }
+    for (const key of ["totalEpisode", "episodeCount"]) {
+      if ((drama[key] === "" || drama[key] === 0 || drama[key] == null) &&
+          cached[key] !== "" && cached[key] !== 0 && cached[key] != null) {
+        drama[key] = cached[key];
+      }
+    }
+  } else {
+    const cover = fixUrl(firstNonEmpty(drama.cover, drama.coverUrl));
+    drama.cover = cover;
+    drama.coverUrl = cover;
+  }
+  cacheWrite("drama:" + drama.sourceId, drama, 30 * minuteMs);
   return drama;
 }
 
@@ -185,7 +265,8 @@ function dramasFromList(rows, categoryName) {
   const items = [];
   const seen = new Set();
   for (const row of Array.isArray(rows) ? rows : []) {
-    const drama = dramaOf(row, categoryName);
+    const built = dramaOf(row, categoryName);
+    const drama = built === null ? null : rememberDrama(built);
     if (drama !== null && !seen.has(drama.sourceId)) {
       seen.add(drama.sourceId);
       items.push(drama);
@@ -590,18 +671,10 @@ function parseDetail(sourceId, html) {
   if (drama === null) {
     throw new Error("VidHub影视未返回所请求的影视详情");
   }
-  const cached = cacheRead("drama:" + sourceId);
-  if (isRecord(cached)) {
-    for (const key of ["cover", "coverUrl", "desc", "intro", "categoryName"]) {
-      if (!drama[key] && cached[key]) {
-        drama[key] = cached[key];
-      }
-    }
-    if ((!drama.tags || drama.tags.length === 0) && Array.isArray(cached.tags)) {
-      drama.tags = cached.tags;
-    }
-  }
-  cacheWrite("drama:" + sourceId, drama, 30 * minuteMs);
+  // dramaOf() no longer writes the cache, so this reads the previous
+  // (list or earlier detail) value, merges cover/intro/etc. into the
+  // detail drama, and writes the unified result once.
+  rememberDrama(drama);
 
   const lineNames = [];
   const namePattern = /data-dropdown-value="([^"]+)"/g;
@@ -792,6 +865,185 @@ function resolveEpisode(ref) {
   return mediaVariant(url, playerUrl);
 }
 
+// ---------- multi-line episode matching ----------
+// Other lines may miss episodes or carry specials/extras, so the same
+// index is not necessarily the same episode. Match in this order:
+//   1. episode number (incl. date episodes), requiring the same
+//      special-kind （特辑/番外/...) and part （上/中/下...) when present;
+//   2. normalized title equality (meaningful titles only);
+//   3. index, only as a last resort and only when neither side carries
+//      conflicting identity (different number/kind/part, or two
+//      different meaningful titles) -- otherwise no fallback variant
+//      is better than silently playing the wrong episode. The index
+//      fallback is kept for opaque titles ("HD"/"正片"/empty) and
+//      single-episode lines, where position is the only signal.
+// Note ep.nid is just the position within its own line, so it is not
+// used as an episode number (it shifts exactly like the index does).
+
+const specialEpisodeKinds = [
+  "特别篇", "特辑", "番外", "花絮", "预告", "彩蛋", "访谈",
+  "幕后", "删减", "未播", "先导", "加更", "直播", "特别",
+];
+
+function chineseNumeralValue(text) {
+  const digits = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+  let total = 0;
+  let current = 0;
+  let seen = false;
+  for (const ch of String(text || "")) {
+    if (Object.prototype.hasOwnProperty.call(digits, ch)) {
+      current = digits[ch];
+      seen = true;
+    } else if (ch === "十") {
+      total += (current === 0 ? 1 : current) * 10;
+      current = 0;
+      seen = true;
+    } else if (ch === "百") {
+      total += (current === 0 ? 1 : current) * 100;
+      current = 0;
+      seen = true;
+    } else {
+      return null;
+    }
+  }
+  return seen ? total + current : null;
+}
+
+function normalizedEpisodeTitle(title) {
+  let text = String(title || "").normalize("NFKC").toLowerCase();
+  text = text.replace(/\bep\s*[-_.]?\s*(\d{1,4})\b/g, "第$1集");
+  text = text.replace(/(?:2160|1440|1080|720|540|480|360)p?\b/g, "");
+  text = text.replace(/4k|fhd|uhd|蓝光|高清|超清|标清/g, "");
+  text = text.replace(/[话話回]/g, "集");
+  text = text.replace(/\d+/g, (digits) => String(parseInt(digits, 10)));
+  text = text.replace(/[\s\-_·.。,:：;；、|/\\()（）[\]【】《》"'“”‘’!！?？~～+]+/g, "");
+  return text;
+}
+
+function episodeInfoOf(ep) {
+  const title = cleanText(isRecord(ep) ? ep.title : "");
+  const text = title.normalize("NFKC");
+  const normalized = normalizedEpisodeTitle(title);
+  const kind = specialEpisodeKinds.find((label) => text.includes(label)) || "";
+  let part = "";
+  const partMatch = /(前篇|后篇|上篇|中篇|下篇|上集|中集|下集)/.exec(text) ||
+    /[（(\[]\s*(上|中|下)\s*[）)\]]/.exec(text) ||
+    /(?:\d|集|话|話|回)\s*(上|中|下)\s*$/.exec(text);
+  if (partMatch) {
+    part = partMatch[1].replace(/篇|集/g, "");
+  } else {
+    const partEn = /\bpart\s*[-_.]?\s*(\d{1,2})\b/i.exec(text);
+    if (partEn) {
+      part = "part" + parseInt(partEn[1], 10);
+    }
+  }
+  let num = null;
+  const dateMatch = /(\d{4})[-./年](\d{1,2})[-./月](\d{1,2})/.exec(text) ||
+    /(?:^|[^\d])(20\d{2})(\d{2})(\d{2})(?:期|[^\d]|$)/.exec(text);
+  if (dateMatch) {
+    num = parseInt(dateMatch[1], 10) * 10000 +
+      parseInt(dateMatch[2], 10) * 100 + parseInt(dateMatch[3], 10);
+  } else {
+    const explicit = /第\s*(\d{1,4})\s*[集话話回期章]/.exec(text);
+    const explicitCn = explicit ? null :
+      /第\s*([零一二两三四五六七八九十百]+)\s*[集话話回期章]/.exec(text);
+    const epMatch = explicit || explicitCn ? null :
+      /(?:^|[^a-z0-9])ep\s*[-_.]?\s*(\d{1,4})(?!\d)/i.exec(text) ||
+      /^\s*(\d{1,4})\s*(?:集|话|話|回|期)?\s*$/.exec(text) ||
+      /^\s*(\d{1,4})\s*[-_、.：:]/.exec(text);
+    if (explicit) {
+      num = parseInt(explicit[1], 10);
+    } else if (explicitCn) {
+      num = chineseNumeralValue(explicitCn[1]);
+    } else if (epMatch) {
+      const value = parseInt(epMatch[1], 10);
+      // A bare resolution ("1080") is not an episode number.
+      if (!/^\s*\d+\s*$/.test(text) ||
+          ![360, 480, 540, 720, 1080, 1440, 2160].includes(value)) {
+        num = value;
+      }
+    } else if (kind !== "") {
+      // "番外1" / "特辑 2": trailing number of a special.
+      const trailing = /(\d{1,3})\s*$/.exec(text);
+      if (trailing) {
+        num = parseInt(trailing[1], 10);
+      }
+    }
+  }
+  const genericTitles = new Set([
+    "", "正片", "播放", "立即播放", "在线播放", "完整版", "原版",
+    "国语", "粤语", "中字", "hd", "tc", "ts", "dvd", "bd", "webdl", "电影", "影片",
+  ]);
+  return {
+    ep,
+    title,
+    normalized,
+    kind,
+    part,
+    num,
+    meaningful: normalized !== "" && !genericTitles.has(normalized),
+  };
+}
+
+function matchEpisodeInLine(primary, episodes, episodeIndex, primaryLineLength) {
+  const infos = (Array.isArray(episodes) ? episodes : [])
+    .filter((ep) => isRecord(ep) && ep.ref !== primary.ep.ref)
+    .map(episodeInfoOf);
+  if (infos.length === 0) {
+    return null;
+  }
+  // 1. Episode number, same special-kind and part.
+  if (primary.num !== null) {
+    const byNumber = infos.filter((info) =>
+      info.num === primary.num && info.kind === primary.kind && info.part === primary.part);
+    if (byNumber.length === 1) {
+      return byNumber[0].ep;
+    }
+    if (byNumber.length > 1) {
+      const byTitle = byNumber.filter((info) =>
+        primary.meaningful && info.normalized === primary.normalized);
+      if (byTitle.length === 1) {
+        return byTitle[0].ep;
+      }
+      if (byNumber.every((info) => info.normalized === byNumber[0].normalized)) {
+        return byNumber[0].ep;
+      }
+      // Ambiguous duplicates: do not guess here; title/index rules
+      // below (with their conflict guards) decide.
+    }
+  }
+  // 2. Normalized title equality (generic titles carry no identity).
+  if (primary.meaningful) {
+    const byTitle = infos.filter((info) => info.normalized === primary.normalized);
+    if (byTitle.length > 0) {
+      return byTitle[0].ep;
+    }
+  }
+  // 3. Index fallback, blocked by any conflicting identity.
+  const candidateEp = Array.isArray(episodes) ? episodes[episodeIndex] : null;
+  if (!isRecord(candidateEp) || candidateEp.ref === primary.ep.ref) {
+    return null;
+  }
+  const candidate = episodeInfoOf(candidateEp);
+  if (primary.num !== null && candidate.num !== null && primary.num !== candidate.num) {
+    return null;
+  }
+  if (primary.kind !== candidate.kind && (primary.kind !== "" || candidate.kind !== "") &&
+      primary.meaningful && candidate.meaningful) {
+    return null;
+  }
+  if (primary.part !== candidate.part && (primary.part !== "" || candidate.part !== "") &&
+      primary.meaningful && candidate.meaningful) {
+    return null;
+  }
+  if (primary.meaningful && candidate.meaningful &&
+      primary.normalized !== candidate.normalized &&
+      !(primaryLineLength === 1 && episodes.length === 1)) {
+    return null;
+  }
+  return candidateEp;
+}
+
 function resolveMedia(task) {
   const ref = episodeRefOf(task);
   const cacheKey = "media:" + ref.ref;
@@ -802,25 +1054,37 @@ function resolveMedia(task) {
   const primary = resolveEpisode(ref);
   const variants = [primary];
   // Same episode on other lines as fallback variants (cap 3 total),
-  // using the line layout cached by detail().
+  // using the line layout cached by detail(). Matched by episode
+  // number, then normalized title, then guarded index (see
+  // matchEpisodeInLine) -- never by index alone, so a line missing an
+  // episode or carrying a special cannot shift every later episode.
   try {
     const parsed = cacheRead("rawdetail:" + ref.vodId);
     const lines = isRecord(parsed) && Array.isArray(parsed.lines) ? parsed.lines : [];
     let episodeIndex = -1;
     let primaryLine = -1;
+    let primaryEp = null;
     lines.forEach((line, lineIndex) => {
-      const index = line.episodes.findIndex((ep) => ep.ref === ref.ref);
+      if (!isRecord(line) || !Array.isArray(line.episodes)) {
+        return;
+      }
+      const index = line.episodes.findIndex((ep) => isRecord(ep) && ep.ref === ref.ref);
       if (index >= 0 && episodeIndex === -1) {
         episodeIndex = index;
         primaryLine = lineIndex;
+        primaryEp = line.episodes[index];
       }
     });
-    if (episodeIndex >= 0) {
+    if (episodeIndex >= 0 && primaryEp !== null) {
+      const primary = episodeInfoOf(primaryEp);
+      const primaryLineLength = lines[primaryLine].episodes.length;
       for (let lineIndex = 0; lineIndex < lines.length && variants.length < 3; lineIndex++) {
-        if (lineIndex === primaryLine) {
+        if (lineIndex === primaryLine || !isRecord(lines[lineIndex]) ||
+            !Array.isArray(lines[lineIndex].episodes)) {
           continue;
         }
-        const ep = lines[lineIndex].episodes[episodeIndex];
+        const ep = matchEpisodeInLine(
+          primary, lines[lineIndex].episodes, episodeIndex, primaryLineLength);
         if (!ep) {
           continue;
         }
@@ -915,15 +1179,19 @@ function rankingPage(boardId, page) {
 // ---------- cover / metadata / stubs for the rest of the interface ----------
 
 function coverAddress(drama, id) {
+  // Every exit goes through fixUrl() (protocol-relative/relative URLs
+  // and the doubanio img1/img3 -> img9 anti-hotlink rewrite): cached
+  // or detail covers may predate that fix or carry a raw host.
   if (isRecord(drama) && firstNonEmpty(drama.cover, drama.coverUrl) !== "") {
     return fixUrl(firstNonEmpty(drama.cover, drama.coverUrl));
   }
   const sourceId = sourceIdOf(firstNonEmpty(id, isRecord(drama) ? drama.sourceId : ""));
   const cached = cacheRead("drama:" + sourceId);
   if (isRecord(cached) && firstNonEmpty(cached.cover, cached.coverUrl) !== "") {
-    return firstNonEmpty(cached.cover, cached.coverUrl);
+    return fixUrl(firstNonEmpty(cached.cover, cached.coverUrl));
   }
-  return fetchDetail(sourceId).drama.cover || "";
+  const fresh = fetchDetail(sourceId).drama;
+  return fixUrl(firstNonEmpty(fresh.cover, fresh.coverUrl));
 }
 
 function needsExtraMetadata(drama) {

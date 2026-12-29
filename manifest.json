@@ -14,16 +14,15 @@
     "vidhub.tv",
     "www.vidhub.tv",
     "*.vidhub.tv",
-    "*.com",
-    "*.net",
-    "*.cn",
-    "*.cc",
-    "*.top",
-    "*.xyz",
-    "*.vip",
-    "*.live",
-    "*.tv",
-    "*.io"
+    "vidhub3.top",
+    "www.vidhub3.top",
+    "*.vidhub3.top",
+    "img9.doubanio.com",
+    "*.doubanio.com",
+    "ffzy-ting.com",
+    "*.ffzy-ting.com",
+    "ffzyread.com",
+    "*.ffzyread.com"
   ],
   "id": "vidhub",
   "name": "VidHub影视",
@@ -35,6 +34,6 @@
     }
   ],
   "runtime": "js",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "baseUrl": "https://www.vidhub.tv"
 }
